@@ -199,35 +199,68 @@ async def call_anthropic(
     """Call Anthropic Messages API directly."""
     
     # Convert OpenAI format messages to Anthropic format
+    # Key challenge: OpenAI sends tool results as separate role="tool" messages,
+    # but Anthropic requires them as tool_result blocks inside a role="user" message
+    # that immediately follows the assistant's tool_use response.
     anthropic_messages = []
-    for msg in messages:
+    i = 0
+    while i < len(messages):
+        msg = messages[i]
         role = msg.get("role", "user")
         content = msg.get("content", "")
         
         if role == "system":
-            # Anthropic uses system as a separate param
             if not system:
                 system = content
+            i += 1
             continue
         
         if role == "assistant":
-            anthropic_messages.append({"role": "assistant", "content": content})
-        elif role == "tool":
-            # Convert tool results
-            anthropic_messages.append({
-                "role": "user",
-                "content": [{
-                    "type": "tool_result",
-                    "tool_use_id": msg.get("tool_call_id", ""),
-                    "content": content,
-                }]
-            })
-        else:
-            # Handle content that might be a list (multimodal) or string
-            if isinstance(content, list):
-                anthropic_messages.append({"role": "user", "content": content})
+            # Check if assistant message has tool_calls (OpenAI format)
+            tool_calls = msg.get("tool_calls", [])
+            if tool_calls:
+                # Convert to Anthropic tool_use content blocks
+                blocks = []
+                if content:
+                    blocks.append({"type": "text", "text": content})
+                for tc in tool_calls:
+                    func = tc.get("function", {})
+                    try:
+                        args = json.loads(func.get("arguments", "{}"))
+                    except (json.JSONDecodeError, TypeError):
+                        args = {}
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": tc.get("id", ""),
+                        "name": func.get("name", ""),
+                        "input": args,
+                    })
+                anthropic_messages.append({"role": "assistant", "content": blocks})
             else:
-                anthropic_messages.append({"role": "user", "content": content})
+                anthropic_messages.append({"role": "assistant", "content": content or ""})
+            i += 1
+            continue
+        
+        if role == "tool":
+            # Collect ALL consecutive tool messages into one user message
+            tool_results = []
+            while i < len(messages) and messages[i].get("role") == "tool":
+                tool_msg = messages[i]
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": tool_msg.get("tool_call_id", ""),
+                    "content": tool_msg.get("content", ""),
+                })
+                i += 1
+            anthropic_messages.append({"role": "user", "content": tool_results})
+            continue
+        
+        # Regular user message
+        if isinstance(content, list):
+            anthropic_messages.append({"role": "user", "content": content})
+        else:
+            anthropic_messages.append({"role": "user", "content": content or ""})
+        i += 1
     
     # Build request body
     body: dict[str, Any] = {
